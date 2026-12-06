@@ -17,13 +17,19 @@
 
 In distributed payment systems, network partitions and process crashes create fundamental outcome ambiguity: when an HTTP response is lost or a worker dies mid-call, the caller cannot distinguish between *never received*, *failed before side effect*, and *committed remotely with a dropped acknowledgment*.
 
-```text
-Naive Retry (Duplicate Side Effect)         Idempotent Resolution (LedgerFlow)
-───────────────────────────────────         ──────────────────────────────────
-Request 1 (Key K) ──► Payment A             Request 1 (Key K) ─┐
-Request 2 (Key K) ──► Payment B (Bug)       Request 2 (Key K) ─┴─► Payment A
-                                                                    ├── Attempt 1: UNKNOWN (op_id=X)
-                                                                    └── Attempt 2: Reconcile(X) ──► SUCCEEDED
+```mermaid
+flowchart TD
+    subgraph Naive["Naive Retry (Duplicate Side Effect)"]
+        N_R1["Request 1 (Key K)"] --> N_P1["Payment A"]
+        N_R2["Request 2 (Key K)"] --> N_P2["Payment B (Duplicate)"]
+    end
+
+    subgraph Safe["Idempotent Resolution (LedgerFlow)"]
+        S_R1["Request 1 (Key K)"] --> S_Pay["Payment A (Single Record)"]
+        S_R2["Request 2 (Key K)"] --> S_Pay
+        S_Pay --> S_A1["Attempt 1: UNKNOWN (op_id = X)"]
+        S_A1 --> S_A2["Attempt 2: Reconcile(X) → SUCCEEDED"]
+    end
 ```
 
 LedgerFlow treats payment execution as a state-machine and concurrency problem rather than simple CRUD persistence:
@@ -65,27 +71,13 @@ LedgerFlow separates the logical payment lifecycle from individual execution att
 
 ## 3. System Architecture & Repository Layout
 
-```text
-  ┌──────────────────────────┐
-  │       HTTP Client        │  Idempotency-Key + Payload
-  └────────────┬─────────────┘
-               ▼
-  ┌──────────────────────────┐
-  │   Django API &           │  Fingerprint check, DB unique constraint,
-  │   Idempotency Layer      │  atomic Payment + PaymentJob creation
-  └────────────┬─────────────┘
-               ▼
-  ┌──────────────────────────┐       ┌──────────────────────────┐
-  │   PostgreSQL Job Queue   │◄─────►│   Lease-Based Worker     │
-  │  (Lease & Backoff State) │       │  (Crash Recovery Loop)   │
-  └──────────────────────────┘       └────────────┬─────────────┘
-                                                  │
-               ┌──────────────────────────────────┴──────────────────────────────────┐
-               ▼                                                                     ▼
-  ┌──────────────────────────┐                                          ┌──────────────────────────┐
-  │   Processor Simulator    │                                          │   Reconciliation Engine  │
-  │ (Deterministic Outcomes) │                                          │ (Resolves UNKNOWN op_id) │
-  └──────────────────────────┘                                          └──────────────────────────┘
+```mermaid
+flowchart TD
+    Client["HTTP Client<br/>(Idempotency-Key + Payload)"] --> API["Django API & Idempotency Layer<br/>(Fingerprint check, DB unique constraint, atomic Payment + Job)"]
+    API --> Queue[("PostgreSQL Job Queue<br/>(Lease & Backoff State)")]
+    Queue <--> Worker["Lease-Based Worker<br/>(Crash Recovery Loop)"]
+    Worker --> Sim["Processor Simulator<br/>(Deterministic Outcomes)"]
+    Worker --> Recon["Reconciliation Engine<br/>(Resolves UNKNOWN op_id)"]
 ```
 
 ### Repository Layout
